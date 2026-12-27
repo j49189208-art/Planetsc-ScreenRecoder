@@ -564,14 +564,17 @@ class RecordService : Service(), CodecScreenRecorder.Listener {
     }
 
     override fun onFatal(message: String, cause: Throwable?) {
-        // 整段录制失败（视频编码器中断、启动失败）。必须真正收尾回待机，
-        // 只写一条错误消息会让界面永远卡在「录制中」。
-        // 临时文件里只有音频轨（视频轨没建起来），直接丢掉，别当成品保存。
+        AppLog.e("Service", "onFatal：$message（phase=${RecordController.state.value.phase}, recorder=${recorder != null}）", cause)
+        // 用户主动停止时 recorder 会先置 null、phase 变为 STOPPING，后台收尾仍在写成品文件。
+        // 此时任何迟到的编码器异常回调都不能删掉成品文件。
+        if (recorder == null || RecordController.state.value.phase == RecordPhase.STOPPING) {
+            AppLog.w("Service", "忽略停止收尾期间到达的异常回调，不删除输出文件")
+            return
+        }
         val file = outputFile
         outputFile = null
         runCatching { file?.delete() }
         mainHandler.post {
-            // 期间用户可能已经手动停止并保存了成品，那就不要覆盖那个状态。
             if (recorder != null) {
                 finishWith(message, error = true)
             }
@@ -644,12 +647,10 @@ class RecordService : Service(), CodecScreenRecorder.Listener {
      */
     private fun saveAndPublish(file: File, durationMs: Long) {
         try {
-            val mime = if (settings.get().codec == VideoCodecChoice.HEVC) {
-                "video/hevc"
-            } else {
-                "video/mp4"
-            }
-            val result = VideoLibrary.save(this, file, durationMs, mime)
+            // 容器是 MP4 时 MIME_TYPE 必须是 video/mp4；写 video/hevc 会让部分相册/播放器
+            // 把 H.264 文件当 HEVC 解码或直接拒绝播放。
+            val result = VideoLibrary.save(this, file, durationMs, "video/mp4")
+            AppLog.d("Service", "已写入相册：${result.displayName} uri=${result.uri}")
             RecordController.publish(
                 RecordUiState(
                     phase = RecordPhase.IDLE,
@@ -659,6 +660,7 @@ class RecordService : Service(), CodecScreenRecorder.Listener {
                 ),
             )
         } catch (t: Throwable) {
+            AppLog.e("Service", "保存到相册失败：${t.javaClass.simpleName}: ${t.message}", t)
             RecordController.publish(
                 RecordUiState(
                     phase = RecordPhase.IDLE,
@@ -691,14 +693,21 @@ class RecordService : Service(), CodecScreenRecorder.Listener {
         Thread {
             try {
                 instance.stop()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                AppLog.e("Service", "录制器停止时异常", t)
             }
             releaseProjection()
             releaseWakeLock()
 
-            if (file != null && file.exists() && file.length() > 0) {
+            val len = if (file != null && file.exists()) file.length() else -1L
+            AppLog.d(
+                "Service",
+                "停止收尾完成：file=${file?.absolutePath} exists=${file?.exists()} size=$len duration=$duration",
+            )
+            if (file != null && file.exists() && len > 0) {
                 saveAndPublish(file, duration)
             } else {
+                AppLog.e("Service", "未生成有效的录像文件：len=$len")
                 RecordController.publish(
                     RecordUiState(
                         phase = RecordPhase.IDLE,

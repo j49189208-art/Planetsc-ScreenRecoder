@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Canvas
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
@@ -28,6 +29,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.graphics.PathParser
+import com.lbc.liblcat.planetsc.app.data.SettingsStore
 import com.lbc.liblcat.planetsc.app.util.AppLog
 import com.lbc.liblcat.planetsc.app.util.PlanetGlyphPaths
 import kotlin.math.sin
@@ -75,7 +77,8 @@ class OverlayControls(
     private val windowManager =
         context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
-    private var root: LinearLayout? = null
+    /** 悬浮条本身就是直接挂在 WindowManager 上的窗口 View（不套外层容器、不扩全屏，杜绝位置错位）。 */
+    private var bar: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
 
     private var pauseIcon: ImageView? = null
@@ -88,6 +91,8 @@ class OverlayControls(
     private var paused = false
     /** 当前窗口底板是否处于待机圆形形态。 */
     private var isIdleShape = true
+    /** 录制时胶囊是否被用户收起成圆形（录制继续进行，仅隐藏操作控件）。 */
+    private var collapsed = false
     private var shapeAnimator: ValueAnimator? = null
 
     /** 当前位置（窗口坐标），用于恢复上次拖到的位置。 */
@@ -102,8 +107,12 @@ class OverlayControls(
     private var zoneRadius = 0
     /** 悬浮条当前是否压在关闭区上（决定松手时收起还是放回原处）。 */
     private var hoveringDismiss = false
+    /** 当前是否正在拖动悬浮窗。 */
+    private var isDraggingWindow = false
+    /** 虚拟机容器不允许第二个悬浮窗时，退化为拖到屏幕底部中央时悬浮球变红提示。 */
+    private var fallbackNoCircle = false
 
-    val isShowing: Boolean get() = root != null
+    val isShowing: Boolean get() = bar != null
 
     fun canShow(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
         Settings.canDrawOverlays(context)
@@ -123,14 +132,14 @@ class OverlayControls(
     }
 
     fun show() {
-        if (root != null) return
+        if (bar != null) return
         if (!canShow()) {
             AppLog.w(TAG, "无悬浮窗权限，跳过显示")
             return
         }
 
         val density = context.resources.displayMetrics.density
-        barHeight = (ACTIVE_HEIGHT_DP * density).toInt()
+        barHeight = activeHeightPx(density)
         loadPosition()
         // 首次显示（没存过位置）摆到右边缘、屏幕中线偏下：既贴边不挡内容，
         // 又在拇指够得到的区域。x 传屏幕宽度，后面的 clampInto 会把它拉到右边缘。
@@ -138,7 +147,10 @@ class OverlayControls(
         val initialX = if (lastX < 0) screenW else lastX
         val initialY = if (lastY < 0) (screenH * 0.55f).toInt() else lastY
 
-        val idleSize = (IDLE_SIZE_DP * density).toInt()
+        val idleSize = idleSizePx(density)
+        val overlayPrefs = context.applicationContext.getSharedPreferences(
+            SettingsStore.PREFS_NAME, Context.MODE_PRIVATE,
+        )
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -151,14 +163,11 @@ class OverlayControls(
             }
         }
 
-        // 左侧：星球按键，录制时在它下方渐显计时
-        val planetColumn = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-        }
+        // 顺序（录制展开态）：黄色星球（展开/收起）→ 停止 → 时间 → 暂停
         val planetSize = (barHeight * 0.52f).toInt()
+        val controlSize = (barHeight * 0.82f).toInt()
 
-        // 星球键：待机点它开始，录制/暂停时点它停止
+        // 星球键：待机点它开始录制；录制/暂停时点它展开或收起胶囊
         recordIcon = ImageView(context).apply {
             setImageDrawable(IconPainter.record(Color.parseColor("#FFD27D")))
             val pad = (barHeight * 0.03f).toInt()
@@ -168,47 +177,53 @@ class OverlayControls(
                 drawable?.wobble()
                 when (mode) {
                     Mode.IDLE -> onStartRequest()
-                    else -> onStop()
+                    else -> {
+                        collapsed = !collapsed
+                        applyMode(animateShape = true)
+                    }
                 }
             }
         }
-        planetColumn.addView(
-            recordIcon,
-            LinearLayout.LayoutParams(planetSize, planetSize),
-        )
+        // 用户自定义悬浮球图标：直接显示所选图片；未选择时使用 Planet.svg 路径。
+        val customIcon = overlayPrefs.getString(SettingsStore.KEY_OVERLAY_ICON_PATH, null)
+            ?.let { path -> runCatching { BitmapFactory.decodeFile(path) }.getOrNull() }
+        if (customIcon != null) {
+            recordIcon?.setImageBitmap(customIcon)
+            recordIcon?.scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        bar.addView(recordIcon, LinearLayout.LayoutParams(planetSize, planetSize))
 
-        // 计时：位于星球下方，录制开始时淡入
+        // 结束录制：仅在展开的录制/暂停态显示
+        stopIcon = ImageView(context).apply {
+            setImageDrawable(IconPainter.stop(Color.parseColor("#FFD27D")))
+            setPadding(controlSize / 6, controlSize / 6, controlSize / 6, controlSize / 6)
+            visibility = View.GONE
+            makeDraggable { if (mode != Mode.IDLE) onStop() }
+        }
+        bar.addView(stopIcon, LinearLayout.LayoutParams(controlSize, controlSize))
+
+        // 时间：位于停止与暂停之间
         timerText = TextView(context).apply {
             text = "00:00"
             setTextColor(Color.WHITE)
-            textSize = 11f
+            textSize = 12f
             gravity = Gravity.CENTER
             visibility = View.GONE
             alpha = 0f
+            setPadding((barHeight * 0.03f).toInt(), 0, (barHeight * 0.03f).toInt(), 0)
         }
-        planetColumn.addView(
-            timerText,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                // 计时稍微压住星球下缘，节省竖向空间且更有层次
-                topMargin = -(barHeight * 0.09f).toInt()
-            },
-        )
         bar.addView(
-            planetColumn,
+            timerText,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
 
-        // 录制态：暂停/继续，位于右侧
-        val pauseSize = (barHeight * 0.82f).toInt()
+        // 暂停/继续，最右侧
         pauseIcon = ImageView(context).apply {
             setImageDrawable(IconPainter.pause(Color.WHITE))
-            setPadding(pauseSize / 5, pauseSize / 5, pauseSize / 5, pauseSize / 5)
+            setPadding(controlSize / 5, controlSize / 5, controlSize / 5, controlSize / 5)
             visibility = View.GONE
             makeDraggable {
                 if (mode == Mode.IDLE) return@makeDraggable
@@ -217,7 +232,7 @@ class OverlayControls(
                 onPauseToggle()
             }
         }
-        bar.addView(pauseIcon, LinearLayout.LayoutParams(pauseSize, pauseSize))
+        bar.addView(pauseIcon, LinearLayout.LayoutParams(controlSize, controlSize))
 
         val lp = WindowManager.LayoutParams(
             idleSize,
@@ -239,7 +254,7 @@ class OverlayControls(
 
         runCatching {
             windowManager.addView(bar, lp)
-            root = bar
+            this.bar = bar
             params = lp
             // 容器本身也挂拖动，这样按钮之间的间隙、计时文字区域同样能拖。
             bar.makeDraggable(null)
@@ -249,7 +264,6 @@ class OverlayControls(
                 TAG,
                 "悬浮条已显示（待机态） loc=(${lp.x},${lp.y}) 屏幕 ${sw}x$sh",
             )
-            // 视图量出真实宽度后再钳一次（悬浮条宽度取决于当前模式）。
             bar.post { reclamp() }
             runCatching { context.registerComponentCallbacks(configCallbacks) }
         }.onFailure {
@@ -260,17 +274,36 @@ class OverlayControls(
     /** 屏幕旋转等配置变化时把悬浮条重新拉回可见范围。 */
     private val configCallbacks = object : ComponentCallbacks {
         override fun onConfigurationChanged(newConfig: Configuration) {
-            root?.post { reclamp() }
+            if (!isDraggingWindow) bar?.post { reclamp() }
         }
 
         @Deprecated("Deprecated in Java")
         override fun onLowMemory() {}
     }
 
+    /** 当前设置的悬浮球直径（dp），范围 40–88。 */
+    private fun overlayBallDp(): Float = context.applicationContext
+        .getSharedPreferences(SettingsStore.PREFS_NAME, Context.MODE_PRIVATE)
+        .getFloat(SettingsStore.KEY_OVERLAY_SIZE_DP, SettingsStore.DEFAULT_OVERLAY_SIZE_DP)
+        .coerceIn(40f, 88f)
+
+    private fun idleSizePx(density: Float): Int = (overlayBallDp() * density).toInt()
+
+    /** 录制胶囊高度随悬浮球一起缩放，默认球 56dp 时为 66dp。 */
+    private fun activeHeightPx(density: Float): Int {
+        val scale = overlayBallDp() / SettingsStore.DEFAULT_OVERLAY_SIZE_DP
+        return (66f * scale * density).toInt().coerceAtLeast((48f * density).toInt())
+    }
+
     /** 当前屏幕宽高（像素）。取不到就用 displayMetrics 兜底。 */
     private fun screenSize(): Pair<Int, Int> = runCatching {
-        val bounds = windowManager.currentWindowMetrics.bounds
-        bounds.width() to bounds.height()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val dm = context.resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        }
     }.getOrElse {
         val dm = context.resources.displayMetrics
         dm.widthPixels to dm.heightPixels
@@ -296,26 +329,25 @@ class OverlayControls(
     // ------------------------------------------------------------ 拖拽关闭
 
     /**
-     * 拖动开始时把「松手就关闭」的圆区挂到屏幕底部中间。
+     * 开始拖动时挂出底部「拖到这里关闭」圆区。
      *
-     * 为什么是**第二个窗口**而不是在悬浮条里塞一个关闭按钮：关闭目标要固定在
-     * 屏幕底部不动，而悬浮条本身是被拖着走的；同一个窗口里做不到。
-     *
-     * 这个窗口必须是 FLAG_NOT_TOUCHABLE，否则它会吃掉手指事件，
-     * 拖动中的 move/up 就断在圆区上了。
-     *
-     * 只在 [Mode.IDLE] 挂出：录制中收起悬浮条，用户就失去了停止按钮，
-     * 而没有入口关闭它，只能等回到 App。待机态收起无此风险。
+     * - 实体机：挂第二个独立悬浮窗圆区（允许），显示正常、松手位置判据精确；
+     * - 虚拟机（拒绝第二个 2038 窗口）：不挂第二个窗口，使用屏幕底部同一圆心坐标做命中判定，
+     *   命中时让悬浮球自身变红提示。
+     * 两种情况下主悬浮窗本身都只用 lp.x/lp.y 跟随手指移动，从不移动到 (0,0)，因此不会左上角闪现。
      */
     private fun showDismissZone() {
-        if (mode != Mode.IDLE) return
-        if (dismissZone != null) return
+        if (mode != Mode.IDLE || dismissZone != null) return
         val d = context.resources.displayMetrics.density
         val size = (DISMISS_ZONE_DP * d).toInt()
         val (sw, sh) = screenSize()
-        // 圆心水平居中，圆的下缘离屏幕底部 DISMISS_ZONE_BOTTOM_DP，避开手势导航条。
         val cx = sw / 2
         val cy = sh - (DISMISS_ZONE_BOTTOM_DP * d).toInt() - size / 2
+        zoneCx = cx
+        zoneCy = cy
+        zoneRadius = size / 2
+        hoveringDismiss = false
+
         val view = DismissZoneView(context)
         val lp = WindowManager.LayoutParams(
             size,
@@ -330,41 +362,51 @@ class OverlayControls(
             x = cx - size / 2
             y = cy - size / 2
         }
-        runCatching {
+        try {
             windowManager.addView(view, lp)
             dismissZone = view
-            zoneCx = cx
-            zoneCy = cy
-            zoneRadius = size / 2
-            hoveringDismiss = false
-        }.onFailure { AppLog.e(TAG, "关闭区添加失败", it) }
+            fallbackNoCircle = false
+        } catch (t: Throwable) {
+            dismissZone = null
+            fallbackNoCircle = true
+            AppLog.w(TAG, "关闭圆区独立窗口被当前环境拒绝，改用悬浮球变红提示：${t.message}")
+        }
     }
 
-    /** 拖动结束（松手/取消）后把关闭区摘掉，不留常驻窗口。 */
     private fun hideDismissZone() {
         hoveringDismiss = false
-        val zone = dismissZone ?: return
+        val zone = dismissZone
         dismissZone = null
-        runCatching { windowManager.removeView(zone) }
+        if (zone != null) runCatching { windowManager.removeView(zone) }
+        if (fallbackNoCircle) {
+            fallbackNoCircle = false
+            paintBar(hovering = false)
+        }
     }
 
-    /**
-     * 按悬浮条当前位置判断有没有压在关闭区上。
-     *
-     * 用「关闭区圆心到悬浮条矩形的最近距离 ≤ 圆半径」判定，
-     * 也就是只要两个图形有接触就算命中，比要求圆心落进圆里宽松得多——
-     * 手指拖着一根长条时很难精确对准一个小圆。
-     */
+    private fun paintBar(hovering: Boolean) {
+        val d = context.resources.displayMetrics.density
+        val h = bar?.height?.takeIf { it > 0 } ?: idleSizePx(d)
+        bar?.background = GradientDrawable().apply {
+            cornerRadius = h / 2f
+            setColor(if (hovering) 0xF2FF3B5C.toInt() else 0xE6111A2B.toInt())
+            setStroke(
+                (1 * d).toInt(),
+                if (hovering) 0xFFFFFFFF.toInt() else 0x556FD3FF.toInt(),
+            )
+        }
+    }
+
     private fun updateDismissHover(lp: WindowManager.LayoutParams) {
-        if (dismissZone == null) return
-        val view = root ?: return
+        if (dismissZone == null && !fallbackNoCircle) return
+        val view = bar ?: return
         val w = view.width.takeIf { it > 0 } ?: barHeight
         val h = view.height.takeIf { it > 0 } ?: barHeight
         val nearestX = zoneCx.coerceIn(lp.x, lp.x + w)
         val nearestY = zoneCy.coerceIn(lp.y, lp.y + h)
         val dx = (zoneCx - nearestX).toFloat()
         val dy = (zoneCy - nearestY).toFloat()
-        val r = zoneRadius.toFloat()
+        val r = (zoneRadius * if (fallbackNoCircle) 1.3f else 1f).toFloat()
         setHovering(dx * dx + dy * dy <= r * r)
     }
 
@@ -372,10 +414,10 @@ class OverlayControls(
         if (hoveringDismiss == hit) return
         hoveringDismiss = hit
         dismissZone?.active = hit
+        if (fallbackNoCircle) paintBar(hovering = hit)
         if (hit) {
-            // 命中给一次震动反馈：松手前就能确认「现在放开是会关掉的」。
             runCatching {
-                root?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                bar?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             }
         }
     }
@@ -393,20 +435,18 @@ class OverlayControls(
 
     /** 把当前悬浮条位置拉回屏幕内，并写回保存值。 */
     private fun reclamp() {
-        val view = root ?: return
+        if (isDraggingWindow) return
+        val view = bar ?: return
+        val container = bar ?: return
         val lp = params ?: return
         val w = view.width.takeIf { it > 0 } ?: barHeight
         val h = view.height.takeIf { it > 0 } ?: barHeight
         val (nx, ny) = clampInto(lp.x, lp.y, w, h)
         if (nx == lp.x && ny == lp.y) return
-        val (sw, sh) = screenSize()
-        AppLog.w(
-            TAG,
-            "悬浮条位置越界 (${lp.x},${lp.y}) → ($nx,$ny)（屏幕 ${sw}x$sh）",
-        )
+        AppLog.w(TAG, "悬浮条位置越界 (${lp.x},${lp.y}) → ($nx,$ny)")
         lp.x = nx
         lp.y = ny
-        runCatching { windowManager.updateViewLayout(view, lp) }
+        runCatching { windowManager.updateViewLayout(container, lp) }
         savePosition(nx, ny)
     }
 
@@ -439,7 +479,6 @@ class OverlayControls(
                     startX = lp.x
                     startY = lp.y
                     dragging = false
-                    // 返回 true 才能持续收到后续 MOVE/UP。
                     true
                 }
 
@@ -448,15 +487,15 @@ class OverlayControls(
                     val dy = event.rawY - downY
                     if (!dragging && (dx * dx + dy * dy) > TOUCH_SLOP_PX * TOUCH_SLOP_PX) {
                         dragging = true
-                        // 一旦确认是拖动（而不是点击），就把关闭区亮出来。
-                        showDismissZone()
+                        isDraggingWindow = true
+                        if (mode == Mode.IDLE) showDismissZone()
                     }
                     if (dragging) {
+                        // 只用 lp.x/lp.y 移动窗口本身：永不移动窗口到 (0,0)，也不用子 View 平移补偿。
                         lp.x = startX + dx.toInt()
                         lp.y = startY + dy.toInt()
-                        val rootView = root
-                        if (rootView != null) {
-                            runCatching { windowManager.updateViewLayout(rootView, lp) }
+                        bar?.let {
+                            runCatching { windowManager.updateViewLayout(it, lp) }
                         }
                         updateDismissHover(lp)
                     }
@@ -464,33 +503,28 @@ class OverlayControls(
                 }
 
                 MotionEvent.ACTION_UP -> {
+                    isDraggingWindow = false
                     if (!dragging && onClick != null) onClick()
                     if (dragging) {
                         if (hoveringDismiss) {
-                            // 松手时压在关闭区上：直接收起，不再钳位置也不保存坐标。
                             dismissByUser()
-                            dragging = false
-                            return@setOnTouchListener true
+                        } else {
+                            hideDismissZone()
+                            reclamp()
+                            savePosition(lp.x, lp.y)
+                            snapToEdge()
                         }
-                        hideDismissZone()
-                        // 松手后先钳回屏幕内（FLAG_LAYOUT_NO_LIMITS 允许拖到屏幕外，
-                        // 拖出去就容易再也找不回来），再保存位置。
-                        reclamp()
-                        val cur = params
-                        if (cur != null) savePosition(cur.x, cur.y)
-                        // 再贴到最近的左右边缘：悬浮球停在屏幕中间会一直挡住内容。
-                        snapToEdge()
                     }
                     dragging = false
                     true
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
+                    isDraggingWindow = false
                     hideDismissZone()
                     if (dragging) {
                         reclamp()
-                        val cur = params
-                        if (cur != null) savePosition(cur.x, cur.y)
+                        savePosition(lp.x, lp.y)
                     }
                     dragging = false
                     true
@@ -529,7 +563,9 @@ class OverlayControls(
      * 横向只剩半个球宽占位，纵向位置完全由用户决定。
      */
     private fun snapToEdge() {
-        val view = root ?: return
+        if (isDraggingWindow) return
+        val view = bar ?: return
+        val container = bar ?: return
         val lp = params ?: return
         val w = view.width.takeIf { it > 0 } ?: barHeight
         val h = view.height.takeIf { it > 0 } ?: barHeight
@@ -542,20 +578,20 @@ class OverlayControls(
         if (nx == lp.x && ny == lp.y) return
         lp.x = nx
         lp.y = ny
-        runCatching { windowManager.updateViewLayout(view, lp) }
+        runCatching { windowManager.updateViewLayout(container, lp) }
         savePosition(nx, ny)
     }
 
     fun hide() {
-        val view = root ?: return
-        // 兜底：拖动中途被打断（权限被收回、服务被销毁）时关闭区可能还挂着。
+        val view = bar ?: return
+        isDraggingWindow = false
         hideDismissZone()
         shapeAnimator?.cancel()
         shapeAnimator = null
         isIdleShape = true
         runCatching { context.unregisterComponentCallbacks(configCallbacks) }
         runCatching { windowManager.removeView(view) }
-        root = null
+        bar = null
         params = null
         pauseIcon = null
         stopIcon = null
@@ -568,21 +604,26 @@ class OverlayControls(
     /** 切换模式并重排按钮可见性。 */
     fun setMode(newMode: Mode) {
         if (mode == newMode) return
+        val previous = mode
         mode = newMode
         paused = newMode == Mode.PAUSED
+        if (newMode == Mode.IDLE) collapsed = false
+        if (previous == Mode.IDLE && newMode == Mode.RECORDING) collapsed = false
         applyMode(animateShape = true)
         AppLog.d(TAG, "悬浮条模式 → $newMode")
     }
 
     private fun applyMode(animateShape: Boolean = false) {
         val idle = mode == Mode.IDLE
+        val expanded = !idle && !collapsed
+        val circle = !expanded
         recordIcon?.visibility = View.VISIBLE
-        pauseIcon?.visibility = if (idle) View.GONE else View.VISIBLE
-        stopIcon?.visibility = View.GONE
-        // 录制/暂停时左侧星球渐变到暖黄色
+        stopIcon?.visibility = if (expanded) View.VISIBLE else View.GONE
+        pauseIcon?.visibility = if (expanded) View.VISIBLE else View.GONE
+        // 录制/暂停时星球变暖黄色（即使胶囊收起也保持黄色）
         (recordIcon?.drawable as? PlanetGlyphDrawable)?.setActive(!idle)
         val timer = timerText
-        if (idle) {
+        if (!expanded) {
             timer?.animate()?.cancel()
             timer?.visibility = View.GONE
             timer?.alpha = 0f
@@ -590,7 +631,7 @@ class OverlayControls(
             if (timer.visibility != View.VISIBLE) {
                 timer.visibility = View.VISIBLE
                 timer.alpha = 0f
-                timer.animate().alpha(1f).setDuration(320).start()
+                timer.animate().alpha(1f).setDuration(240).start()
             } else {
                 timer.alpha = 1f
             }
@@ -599,9 +640,8 @@ class OverlayControls(
             if (paused) IconPainter.play(Color.WHITE) else IconPainter.pause(Color.WHITE),
         )
         timerText?.setTextColor(if (paused) 0xFFFFC107.toInt() else Color.WHITE)
-        // 内容显隐确定后再更新底板，这样测量出的胶囊宽度是完整的
-        if (isIdleShape != idle || !animateShape) {
-            updateWindowShape(idle, animateShape && isIdleShape != idle)
+        if (isIdleShape != circle || !animateShape) {
+            updateWindowShape(circle, animateShape && isIdleShape != circle)
         }
     }
 
@@ -612,17 +652,19 @@ class OverlayControls(
      * 所以矩形底板会像水滴一样平滑伸展开，而不是一下子换形状。
      */
     private fun updateWindowShape(idle: Boolean, animate: Boolean) {
-        val view = root ?: return
+        val view = bar ?: return
+        val container = bar ?: return
         val p = params ?: return
+        if (isDraggingWindow) return
         val density = context.resources.displayMetrics.density
-        val idleSize = (IDLE_SIZE_DP * density).toInt()
-        val activeHeight = (ACTIVE_HEIGHT_DP * density).toInt()
+        val idleSize = idleSizePx(density)
+        val activeHeight = activeHeightPx(density)
 
         fun apply(w: Int, h: Int) {
             p.width = w
             p.height = h
             (view.background as? GradientDrawable)?.cornerRadius = h / 2f
-            runCatching { windowManager.updateViewLayout(view, p) }
+            runCatching { windowManager.updateViewLayout(container, p) }
         }
 
         shapeAnimator?.cancel()
@@ -670,12 +712,12 @@ class OverlayControls(
     private fun measureActiveWidth(view: View, activeHeight: Int, density: Float): Int {
         val (sw, _) = screenSize()
         val widthSpec = View.MeasureSpec.makeMeasureSpec(
-            (sw * 0.9f).toInt().coerceAtLeast((IDLE_SIZE_DP * density).toInt()),
+            (sw * 0.9f).toInt().coerceAtLeast(idleSizePx(density)),
             View.MeasureSpec.AT_MOST,
         )
         val heightSpec = View.MeasureSpec.makeMeasureSpec(activeHeight, View.MeasureSpec.EXACTLY)
         view.measure(widthSpec, heightSpec)
-        return view.measuredWidth.coerceAtLeast((IDLE_SIZE_DP * density).toInt())
+        return view.measuredWidth.coerceAtLeast(idleSizePx(density))
     }
 
     fun setPaused(value: Boolean) {

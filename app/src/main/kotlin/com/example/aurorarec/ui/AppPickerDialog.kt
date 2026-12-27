@@ -26,17 +26,25 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import com.lbc.liblcat.planetsc.app.i18n.Lang
 import com.lbc.liblcat.planetsc.app.media.CapturableApp
 import com.lbc.liblcat.planetsc.app.media.CapturableAppsResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+
+/** 应用选择器图标缓存：避免每次打开/滚动都重新 Drawable → Bitmap。 */
+private val pickerIconCache = ConcurrentHashMap<String, ImageBitmap>()
 
 /**
  * 选择「只录哪些应用的声音」。
@@ -53,6 +61,7 @@ fun AppPickerDialog(
     apps: List<CapturableApp>,
     selected: Set<Int>,
     scanInfo: CapturableAppsResult?,
+    loading: Boolean = false,
     onConfirm: (Set<Int>) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -173,6 +182,12 @@ fun AppPickerDialog(
                 }
                 Spacer(Modifier.height(8.dp))
                 when {
+                    loading && apps.isEmpty() -> Text(
+                        text = Lang.s("正在读取应用列表…"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
                     apps.isEmpty() -> Text(
                         text = Lang.s("没有可选的应用。"),
                         style = MaterialTheme.typography.bodySmall,
@@ -226,17 +241,32 @@ private fun AppRow(
     ) {
         Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
             val icon = app.icon
-            if (icon != null) {
-                val bitmap = remember(icon) {
-                    runCatching { icon.toBitmap(64, 64).asImageBitmap() }.getOrNull()
+            // 图标转位图放到后台线程并缓存：以前在组合阶段同步 toBitmap，
+            // 打开列表/快速滚动时会卡在主线程。
+            val bitmap by produceState<ImageBitmap?>(
+                initialValue = pickerIconCache[app.packageName],
+                key1 = app.packageName,
+            ) {
+                if (value == null && icon != null) {
+                    val loaded = withContext(Dispatchers.Default) {
+                        runCatching { icon.toBitmap(64, 64).asImageBitmap() }.getOrNull()
+                    }
+                    if (loaded != null) pickerIconCache[app.packageName] = loaded
+                    value = loaded
                 }
-                if (bitmap != null) {
-                    Image(
-                        bitmap = bitmap,
-                        contentDescription = null,
-                        modifier = Modifier.size(28.dp),
-                    )
-                }
+            }
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap!!,
+                    contentDescription = null,
+                    modifier = Modifier.size(28.dp),
+                )
+            } else {
+                Text(
+                    text = app.label.take(1),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
         Column(Modifier.weight(1f)) {

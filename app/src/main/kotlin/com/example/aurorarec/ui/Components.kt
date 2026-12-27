@@ -21,6 +21,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,6 +32,7 @@ import dev.chrisbanes.haze.HazeInput
 import dev.chrisbanes.haze.blur.HazeBlurStyle
 import dev.chrisbanes.haze.blur.hazeBlur
 import com.lbc.liblcat.planetsc.app.i18n.Lang
+import com.lbc.liblcat.planetsc.app.util.PerformanceMode
 import java.util.Locale
 
 /**
@@ -49,26 +51,17 @@ fun SectionCard(
 ) {
     val shape = RoundedCornerShape(20.dp)
     val container = MaterialTheme.colorScheme.surfaceContainer
-    val starHaze = LocalStarHaze.current
-    // 有星空图层时，卡片变成半透明磨砂玻璃：把卡片后面的星点高斯模糊后透出来。
-    val cardModifier = modifier.fillMaxWidth().let { base ->
-        if (starHaze != null) {
-            base.clip(shape).hazeBlur(
-                input = HazeInput.Backdrop(starHaze),
-                style = HazeBlurStyle {
-                    blurRadius(12.dp)
-                    backgroundColor(container.copy(alpha = 0.74f))
-                },
-            )
-        } else {
-            base
-        }
-    }
+    val lowPerformance = remember { PerformanceMode.isLowPerformance }
+    // 仿 Miuix 玻璃思路：卡片不做逐卡片实时背景模糊（Haze 每个卡片每帧重算，
+    // 加上动态星空/滚动会明显掉帧），改为稳定的半透明磨砂底色。
+    // 真正的实时玻璃模糊只留给顶栏和底部导航栏两个小区域。
+    val cardModifier = modifier
+        .fillMaxWidth()
+        .clip(shape)
+        .background(container.copy(alpha = if (lowPerformance) 0.90f else 0.82f))
     Card(
         modifier = cardModifier,
-        colors = CardDefaults.cardColors(
-            containerColor = if (starHaze != null) Color.Transparent else container,
-        ),
+        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         border = BorderStroke(
             1.dp,

@@ -53,9 +53,13 @@ object VideoLibrary {
             ?: error("相册拒绝写入（无法创建媒体条目）")
 
         try {
-            resolver.openOutputStream(uri)?.use { out ->
+            val expectedBytes = file.length()
+            val copied = resolver.openOutputStream(uri)?.use { out ->
                 file.inputStream().use { input -> input.copyTo(out, 256 * 1024) }
             } ?: error("无法打开相册输出流")
+            if (copied <= 0L || copied != expectedBytes) {
+                error("写入相册不完整：期望 $expectedBytes 字节，实际写入 $copied 字节")
+            }
         } catch (t: Throwable) {
             resolver.delete(uri, null, null)
             throw t

@@ -102,7 +102,6 @@ fun SettingsSection(
     rootAvailable: Boolean,
     remoteSubmixHal: Boolean,
     editable: Boolean,
-    onPickApps: () -> Unit,
     onChange: ((RecordingConfig) -> RecordingConfig) -> Unit,
     modifier: Modifier = Modifier,
     /**
@@ -120,7 +119,6 @@ fun SettingsSection(
             rootAvailable = rootAvailable,
             remoteSubmixHal = remoteSubmixHal,
             editable = editable,
-            onPickApps = onPickApps,
             onChange = onChange,
             recommendedBitRateMbps = recommendedBitRateMbps,
         )
@@ -133,7 +131,6 @@ private fun SettingsSectionContent(
     rootAvailable: Boolean,
     remoteSubmixHal: Boolean,
     editable: Boolean,
-    onPickApps: () -> Unit,
     onChange: ((RecordingConfig) -> RecordingConfig) -> Unit,
     recommendedBitRateMbps: Int = 0,
 ) {
@@ -354,13 +351,6 @@ private fun SettingsSectionContent(
                     current.copy(audio = AudioSourceMode.entries[index])
                 }
             },
-        )
-        // 始终渲染这一行。之前用 if (usesInternalAudio) 包住，
-        // 默认「仅麦克风」时整行消失，用户根本找不到入口。
-        AppFilterRow(
-            selectedCount = config.targetUids.size,
-            enabled = config.usesInternalAudio && editable,
-            onClick = onPickApps,
         )
         // 免弹窗模式没有 MediaProjection，内录只能靠 REMOTE_SUBMIX；
         // 而它依赖 r_submix HAL，缺失时这条路彻底走不通。

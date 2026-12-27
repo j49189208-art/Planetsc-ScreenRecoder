@@ -17,11 +17,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.pager.HorizontalPager
@@ -39,6 +42,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -47,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -61,11 +66,14 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
 import dev.chrisbanes.haze.HazeInput
+import dev.chrisbanes.haze.HazeProgressive
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.blur.HazeBlurStyle
 import dev.chrisbanes.haze.blur.hazeBlur
@@ -85,12 +93,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.hardware.display.DisplayManager
 import android.view.Display
 import android.view.WindowManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import com.lbc.liblcat.planetsc.app.i18n.Lang
+import com.lbc.liblcat.planetsc.app.data.ThemeMode
 import com.lbc.liblcat.planetsc.app.media.CapturableApp
 import com.lbc.liblcat.planetsc.app.media.SavedVideo
 import com.lbc.liblcat.planetsc.app.model.AspectRatioMode
@@ -102,6 +112,7 @@ import com.lbc.liblcat.planetsc.app.service.RecordUiState
 import com.lbc.liblcat.planetsc.app.ui.theme.AuroraColors
 import com.lbc.liblcat.planetsc.app.ui.theme.AuroraTheme
 import com.lbc.liblcat.planetsc.app.util.AppLog
+import com.lbc.liblcat.planetsc.app.util.PerformanceMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -167,9 +178,20 @@ fun MainScreen(
     /** 非空时显示带倒计时的「撤销」横幅。 */
     pendingUndo: PendingUndo? = null,
     onUndoDelete: () -> Unit = {},
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
+    onThemeModeChange: (ThemeMode) -> Unit = {},
+    backgroundPath: String? = null,
+    onPickBackground: () -> Unit = {},
+    onResetBackground: () -> Unit = {},
+    overlayIconPath: String? = null,
+    overlaySizeDp: Float = 56f,
+    onPickOverlayIcon: () -> Unit = {},
+    onResetOverlayIcon: () -> Unit = {},
+    onOverlaySizeChange: (Float) -> Unit = {},
 ) {
     val busy = state.phase == RecordPhase.PREPARING || state.phase == RecordPhase.STOPPING
     val screen = rememberScreenInfo()
+    val statusBarHeight = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     // 码率滑块上的「推荐」刻度 = 选「自动」时按画质公式实际会用的码率。
     // 它随分辨率/帧率/编码格式变化，所以每次重组都按当前配置重算。
     val recommendedBitRateMbps = remember(config, screen) {
@@ -195,6 +217,10 @@ fun MainScreen(
     val hazeState = rememberHazeState()
     // 卡片磨砂用的星空图层状态：卡片后面的星点会被高斯模糊后透出来。
     val starHaze = rememberHazeState()
+    // 模拟器/软件渲染上实时模糊和全屏动画开销极高，自动退化为半透明纯色栏。
+    val lowPerformance = remember { PerformanceMode.isLowPerformance }
+    // 仿 Miuix：运行时着色器需要 Android 13+，更低版本退化为纯色半透明栏。
+    val blurSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !lowPerformance
 
     // 当前该显示的横幅：撤销优先于普通提示（删除时再给「查看」入口没有意义）。
     val activeBanner: BannerPayload? = when {
@@ -215,14 +241,43 @@ fun MainScreen(
     }
 
     Box(Modifier.fillMaxSize()) {
+        // 可选的用户自定义背景图；上面叠一层主题色遮罩保证文字与卡片可读。
+        if (backgroundPath != null) {
+            val bgBitmap = remember(backgroundPath) {
+                runCatching {
+                    android.graphics.BitmapFactory.decodeFile(backgroundPath)?.asImageBitmap()
+                }.getOrNull()
+            }
+            if (bgBitmap != null) {
+                Image(
+                    bitmap = bgBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                val darkBg = MaterialTheme.colorScheme.background.luminance() < 0.5f
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(
+                            if (darkBg) Color.Black.copy(alpha = 0.55f)
+                            else Color.White.copy(alpha = 0.72f),
+                        ),
+                )
+            }
+        }
         // 淡淡的星点与轨道弧线铺在最底层，卡片与文字仍然清晰可读。
-        PlanetBackdrop(Modifier.fillMaxSize().hazeSource(starHaze))
+        PlanetBackdrop(
+            Modifier.fillMaxSize().then(
+                if (blurSupported) Modifier.hazeSource(starHaze) else Modifier,
+            ),
+        )
         CompositionLocalProvider(LocalStarHaze provides starHaze) {
             HorizontalPager(
             state = pagerState,
             modifier = Modifier
                 .fillMaxSize()
-                .hazeSource(hazeState),
+                .then(if (blurSupported) Modifier.hazeSource(hazeState) else Modifier),
         ) { page ->
             val pageTab = MainTab.entries[page]
             // 每页一份滚动状态；到尽头的阻尼用系统自带的 overscrollEffect
@@ -238,7 +293,7 @@ fun MainScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 // 顶栏浮在内容之上，这里留出它的高度，内容从它下面滑过。
-                Spacer(Modifier.height(TOP_BAR_HEIGHT))
+                Spacer(Modifier.height(TOP_BAR_HEIGHT + statusBarHeight))
                 when (pageTab) {
                     MainTab.HOME -> {
                         RecordCard(
@@ -250,6 +305,7 @@ fun MainScreen(
                             onStart = onStart,
                             onStop = onStop,
                             onTogglePause = onTogglePause,
+                            onPickApps = onOpenAppPicker,
                         )
                         SettingsSection(
                             config = config,
@@ -257,7 +313,6 @@ fun MainScreen(
                             remoteSubmixHal = caps.remoteSubmixHal,
                             editable = !busy && state.phase != RecordPhase.RECORDING &&
                                 state.phase != RecordPhase.PAUSED,
-                            onPickApps = onOpenAppPicker,
                             onChange = onChangeConfig,
                             recommendedBitRateMbps = recommendedBitRateMbps,
                         )
@@ -279,6 +334,19 @@ fun MainScreen(
                             overlayAllowed = overlayAllowed,
                             onRequestOverlay = onRequestOverlay,
                         )
+                        ThemeCard(themeMode, onThemeModeChange)
+                        ThemeBackgroundCard(
+                            hasBackground = backgroundPath != null,
+                            onPickBackground = onPickBackground,
+                            onResetBackground = onResetBackground,
+                        )
+                        OverlayStyleCard(
+                            overlaySizeDp = overlaySizeDp,
+                            hasCustomIcon = overlayIconPath != null,
+                            onOverlaySizeChange = onOverlaySizeChange,
+                            onPickOverlayIcon = onPickOverlayIcon,
+                            onResetOverlayIcon = onResetOverlayIcon,
+                        )
                         LanguageCard()
                     }
                 }
@@ -287,7 +355,7 @@ fun MainScreen(
             }
             }
         }
-        TopBar(screen, hazeState, Modifier.align(Alignment.TopCenter))
+        TopBar(screen, hazeState, statusBarHeight, Modifier.align(Alignment.TopCenter))
         // 横幅只有一个位置，谁先谁占；而且浮在底栏上方盖住内容，不再把卡片往下挤。
         AnimatedVisibility(
             visible = activeBanner != null,
@@ -354,28 +422,62 @@ private data class BannerPayload(
 private fun TopBar(
     screen: ScreenInfo,
     hazeState: HazeState,
+    statusBarHeight: Dp,
     modifier: Modifier = Modifier,
 ) {
     val bg = MaterialTheme.colorScheme.background
-    Box(
-        modifier
-            .fillMaxWidth()
-            .height(TOP_BAR_HEIGHT)
-            // 用 Backdrop（而不是 Sources）：文档说「大多数情况用 Backdrop」，
-            // 它在 Android 上走窗口级原生 backdrop 渲染，不依赖把源内容抓成位图。
-            // 底色放进 style 的 backgroundColor，不再另外叠一层 background——
-            // 否则容易像上一版那样变成"只有半透明底、看不出模糊"。
-            .hazeBlur(
-                input = HazeInput.Backdrop(hazeState),
-                style = HazeBlurStyle {
-                    blurRadius(24.dp)
-                    backgroundColor(bg.copy(alpha = 0.55f))
-                },
-            )
-            .padding(horizontal = 16.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Header(screen)
+    val blurSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        !remember { PerformanceMode.isLowPerformance }
+    // 额外向下留一段透明渐变拖尾：模糊和遮罩在拖尾里衰减到 0，
+    // 避免在顶栏固定高度处出现一条突兀的水平断线。
+    val fadeTail = 26.dp
+    val totalHeight = TOP_BAR_HEIGHT + statusBarHeight + fadeTail
+    val base = modifier.fillMaxWidth().height(totalHeight)
+    val styled = if (!blurSupported) {
+        // Android 12 及以下 / 模拟器：不做模糊，仅用渐变遮罩保证标题可读。
+        base
+    } else {
+        // 仿 Miuix 顶部：小半径模糊 + 自上而下强度递减的渐进模糊，
+        // 顶部状态栏附近最强，向标题下方逐渐淡出，不是一整块均匀模糊。
+        base.hazeBlur(
+            input = HazeInput.Backdrop(hazeState),
+            style = HazeBlurStyle {
+                blurRadius(10.dp)
+                backgroundColor(Color.Transparent)
+                progressive(
+                    HazeProgressive.verticalGradient(
+                        easing = LinearEasing,
+                        startIntensity = 1f,
+                        endIntensity = 0f,
+                    ),
+                )
+            },
+        )
+    }
+    val scrim = if (blurSupported) {
+        Brush.verticalGradient(
+            0f to bg.copy(alpha = 0.62f),
+            0.55f to bg.copy(alpha = 0.28f),
+            1f to Color.Transparent,
+        )
+    } else {
+        Brush.verticalGradient(
+            0f to bg.copy(alpha = 0.95f),
+            0.72f to bg.copy(alpha = 0.62f),
+            1f to Color.Transparent,
+        )
+    }
+    Box(styled) {
+        Box(Modifier.matchParentSize().background(scrim))
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(TOP_BAR_HEIGHT + statusBarHeight)
+                .padding(start = 16.dp, end = 16.dp, top = statusBarHeight),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Header(screen)
+        }
     }
 }
 
@@ -432,6 +534,120 @@ private fun LanguageCard() {
     }
 }
 
+/** 外观模式：跟随系统 / 深色 / 浅色。写入 SettingsStore 后立即重组生效。 */
+@Composable
+private fun ThemeCard(
+    themeMode: ThemeMode,
+    onThemeModeChange: (ThemeMode) -> Unit,
+) {
+    val options = listOf(
+        Lang.s("跟随系统"),
+        Lang.s("深色"),
+        Lang.s("浅色"),
+    )
+    val selectedIndex = when (themeMode) {
+        ThemeMode.SYSTEM -> 0
+        ThemeMode.DARK -> 1
+        ThemeMode.LIGHT -> 2
+    }
+    SectionCard(title = Lang.s("外观")) {
+        OptionWrapRow(
+            label = "",
+            options = options,
+            selectedIndex = selectedIndex,
+            perRow = 3,
+            onSelect = { index ->
+                onThemeModeChange(
+                    when (index) {
+                        0 -> ThemeMode.SYSTEM
+                        1 -> ThemeMode.DARK
+                        else -> ThemeMode.LIGHT
+                    },
+                )
+            },
+        )
+    }
+}
+
+/** 应用背景：选择相册图片（内部压缩保存）或恢复默认深空背景。 */
+@Composable
+private fun ThemeBackgroundCard(
+    hasBackground: Boolean,
+    onPickBackground: () -> Unit,
+    onResetBackground: () -> Unit,
+) {
+    SectionCard(title = Lang.s("背景")) {
+        Text(
+            text = Lang.s(if (hasBackground) "已自定义背景" else "使用默认深空背景"),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(
+            Modifier.padding(top = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilledTonalButton(onClick = onPickBackground) {
+                Text(Lang.s("更换背景"))
+            }
+            if (hasBackground) {
+                OutlinedButton(onClick = onResetBackground) {
+                    Text(Lang.s("恢复默认"))
+                }
+            }
+        }
+    }
+}
+
+/** 悬浮球样式：自定义图标与大小。 */
+@Composable
+private fun OverlayStyleCard(
+    overlaySizeDp: Float,
+    hasCustomIcon: Boolean,
+    onOverlaySizeChange: (Float) -> Unit,
+    onPickOverlayIcon: () -> Unit,
+    onResetOverlayIcon: () -> Unit,
+) {
+    var draftSize by remember(overlaySizeDp) { mutableFloatStateOf(overlaySizeDp) }
+    SectionCard(title = Lang.s("悬浮球")) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = Lang.s("大小"),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "${draftSize.roundToInt()}dp",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        Slider(
+            value = draftSize,
+            onValueChange = { draftSize = it },
+            onValueChangeFinished = { onOverlaySizeChange(draftSize) },
+            valueRange = 40f..88f,
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilledTonalButton(onClick = onPickOverlayIcon) {
+                Text(Lang.s("选择图标"))
+            }
+            if (hasCustomIcon) {
+                OutlinedButton(onClick = onResetOverlayIcon) {
+                    Text(Lang.s("恢复默认"))
+                }
+            }
+        }
+    }
+}
+
 /**
  * 底部导航栏。
  *
@@ -449,17 +665,23 @@ private fun MainNavBar(
     modifier: Modifier = Modifier,
 ) {
     val bg = MaterialTheme.colorScheme.background
-    Column(
-        modifier
-            .fillMaxWidth()
-            .hazeBlur(
-                input = HazeInput.Backdrop(hazeState),
-                style = HazeBlurStyle {
-                    blurRadius(24.dp)
-                    backgroundColor(bg.copy(alpha = 0.72f))
-                },
-            ),
-    ) {
+    val blurSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        !remember { PerformanceMode.isLowPerformance }
+    val base = modifier.fillMaxWidth()
+    val styled = if (!blurSupported) {
+        // Android 12 及以下（以及模拟器）：仿 Miuix 直接退化为纯色半透明栏。
+        base.background(bg.copy(alpha = 0.94f))
+    } else {
+        // 底栏使用小半径玻璃模糊 + 更高一点的不透明底，接近 KernelSU 的 Miuix 胶囊质感。
+        base.hazeBlur(
+            input = HazeInput.Backdrop(hazeState),
+            style = HazeBlurStyle {
+                blurRadius(8.dp)
+                backgroundColor(bg.copy(alpha = 0.66f))
+            },
+        )
+    }
+    Column(styled) {
         Box(
             Modifier
                 .fillMaxWidth()
@@ -697,6 +919,7 @@ private fun RecordCard(
     onStart: () -> Unit,
     onStop: () -> Unit,
     onTogglePause: () -> Unit,
+    onPickApps: () -> Unit,
 ) {
     val recording = state.phase == RecordPhase.RECORDING
     val paused = state.phase == RecordPhase.PAUSED
@@ -787,12 +1010,14 @@ private fun RecordCard(
                 }
             }
         }
-        if (config.usesInternalAudio) {
-            Spacer(Modifier.height(10.dp))
-            // 把已限定的应用摆在录制键正下方：这是最容易忘记的一项设置，
-            // 录完才发现漏选了某个应用就白录了。
-            SelectedAppsRow(selectedApps)
-        }
+        Spacer(Modifier.height(10.dp))
+        // 声音范围入口就在录制键正下方，点一下即可打开应用选择器。
+        SelectedAppsRow(
+            apps = selectedApps,
+            enabled = config.usesInternalAudio && !busy &&
+                state.phase != RecordPhase.RECORDING && state.phase != RecordPhase.PAUSED,
+            onClick = onPickApps,
+        )
 
         if (state.phase == RecordPhase.STOPPING) {
             Spacer(Modifier.height(12.dp))
@@ -842,9 +1067,16 @@ private fun RecordCard(
  * 显示应用图标而不是名字：图标更紧凑，一行能放更多，且无需截断长名字。
  */
 @Composable
-private fun SelectedAppsRow(apps: List<CapturableApp>) {
+private fun SelectedAppsRow(
+    apps: List<CapturableApp>,
+    enabled: Boolean = true,
+    onClick: () -> Unit = {},
+) {
     Row(
-        Modifier.fillMaxWidth(),
+        Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         AuroraIcon(
@@ -1498,10 +1730,20 @@ fun rememberScreenInfo(): ScreenInfo {
     return remember(context) {
         runCatching {
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val bounds = wm.currentWindowMetrics.bounds
+            val dmMetrics = context.resources.displayMetrics
+            val width: Int
+            val height: Int
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                val bounds = wm.currentWindowMetrics.bounds
+                width = bounds.width()
+                height = bounds.height()
+            } else {
+                width = dmMetrics.widthPixels
+                height = dmMetrics.heightPixels
+            }
             val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
             val refresh = dm.getDisplay(Display.DEFAULT_DISPLAY)?.refreshRate ?: 60f
-            ScreenInfo(bounds.width(), bounds.height(), refresh)
+            ScreenInfo(width, height, refresh)
         }.getOrElse { ScreenInfo(1080, 1920, 60f) }
     }
 }

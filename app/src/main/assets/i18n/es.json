@@ -186,6 +186,21 @@
     "首页": "Inicio",
     "高度": "Alto",
     "麦克风": "Micrófono",
-    "麦克风 + 内录": "Micrófono + interno"
+    "麦克风 + 内录": "Micrófono + interno",
+    "外观": "Apariencia",
+    "深色": "Oscuro",
+    "浅色": "Claro",
+    "悬浮球": "Bola flotante",
+    "大小": "Tamaño",
+    "选择图标": "Elegir icono",
+    "恢复默认": "Restablecer",
+    "背景": "Fondo",
+    "更换背景": "Cambiar fondo",
+    "已自定义背景": "Fondo personalizado activo",
+    "使用默认深空背景": "Usando fondo espacial predeterminado",
+    "背景已更新": "Fondo actualizado",
+    "悬浮球图标已更新": "Icono de bola flotante actualizado",
+    "图片读取失败": "Error al leer la imagen",
+    "正在读取应用列表…": "Cargando aplicaciones…"
   }
 }

@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.lbc.liblcat.planetsc.app.data.ThemeMode
 
 /**
  * 与应用图标同源的星球色系（深空蓝底 + 青蓝星球 + 珊瑚红录制点）。
@@ -143,16 +144,22 @@ private val AuroraTypography = Typography().let { base ->
 @Composable
 fun AuroraTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
     dynamicColor: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
+    val useDark = when (themeMode) {
+        ThemeMode.SYSTEM -> darkTheme
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+    }
     val scheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            if (useDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
         }
 
-        darkTheme -> DarkScheme
+        useDark -> DarkScheme
         else -> LightScheme
     }
     MaterialTheme(colorScheme = scheme, typography = AuroraTypography, content = content)

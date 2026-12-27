@@ -307,9 +307,9 @@ object VideoPlanner {
             return (mbps * 1_000_000).toInt()
         }
         val bitsPerPixel = when (config.quality) {
-            Quality.LOW -> 0.05
-            Quality.MEDIUM -> 0.10
-            Quality.HIGH -> 0.16
+            Quality.LOW -> 0.08
+            Quality.MEDIUM -> 0.14
+            Quality.HIGH -> 0.24
         }
         // HEVC 同画质大约只需 AVC 的 65% 码率。
         val codecFactor = if (config.codec == VideoCodecChoice.HEVC) 0.65 else 1.0

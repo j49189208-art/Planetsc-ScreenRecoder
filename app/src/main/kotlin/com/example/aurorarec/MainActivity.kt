@@ -4,6 +4,8 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -11,15 +13,22 @@ import android.os.Bundle
 import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -27,8 +36,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.runtime.collectAsState
+import androidx.core.view.WindowCompat
 import com.lbc.liblcat.planetsc.app.data.SettingsStore
+import com.lbc.liblcat.planetsc.app.data.ThemeMode
 import com.lbc.liblcat.planetsc.app.i18n.Lang
 import com.lbc.liblcat.planetsc.app.media.CapturableApp
 import com.lbc.liblcat.planetsc.app.media.CapturableApps
@@ -38,6 +50,7 @@ import com.lbc.liblcat.planetsc.app.media.VideoLibrary
 import com.lbc.liblcat.planetsc.app.root.MagiskModule
 import com.lbc.liblcat.planetsc.app.root.RootShell
 import com.lbc.liblcat.planetsc.app.root.ShizukuBridge
+import com.lbc.liblcat.planetsc.app.util.AppLog
 import com.lbc.liblcat.planetsc.app.service.OverlayController
 import com.lbc.liblcat.planetsc.app.service.RecordController
 import com.lbc.liblcat.planetsc.app.service.RecordPhase
@@ -54,6 +67,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import java.io.File
+import java.io.FileOutputStream
 
 class MainActivity : ComponentActivity() {
 
@@ -128,8 +143,24 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            AuroraTheme {
-                AppRoot()
+            val themeMode by settings.themeMode.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val effectiveDark = when (themeMode) {
+                ThemeMode.SYSTEM -> systemDark
+                ThemeMode.DARK -> true
+                ThemeMode.LIGHT -> false
+            }
+            val view = LocalView.current
+            SideEffect {
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = !effectiveDark
+                controller.isAppearanceLightNavigationBars = !effectiveDark
+            }
+            AuroraTheme(themeMode = themeMode) {
+                AppRoot(
+                    themeMode = themeMode,
+                    onThemeModeChange = { settings.setThemeMode(it) },
+                )
             }
         }
     }
@@ -154,10 +185,53 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun AppRoot() {
+    private fun AppRoot(
+        themeMode: ThemeMode,
+        onThemeModeChange: (ThemeMode) -> Unit,
+    ) {
         val config by settings.config.collectAsState()
         val state by RecordController.state.collectAsState()
+        val backgroundPath by settings.backgroundPath.collectAsState()
+        val overlayIconPath by settings.overlayIconPath.collectAsState()
+        val overlaySizeDp by settings.overlaySizeDp.collectAsState()
         val scope = rememberCoroutineScope()
+
+        // 图片选择：复制到应用内部存储，避免外部 URI 权限过期后背景/图标丢失。
+        val backgroundPicker = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+            if (uri != null) {
+                scope.launch {
+                    val path = withContext(Dispatchers.IO) {
+                        importImage(uri, "app_background.jpg", 1920, jpeg = true)
+                    }
+                    if (path != null) {
+                        settings.setBackgroundPath(path)
+                        post(Lang.s("背景已更新"))
+                    } else {
+                        post(Lang.s("图片读取失败"), error = true)
+                    }
+                }
+            }
+        }
+        val overlayIconPicker = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+            if (uri != null) {
+                scope.launch {
+                    val path = withContext(Dispatchers.IO) {
+                        importImage(uri, "overlay_icon.png", 256, jpeg = false)
+                    }
+                    if (path != null) {
+                        settings.setOverlayIconPath(path)
+                        OverlayController.refreshStyle(this@MainActivity)
+                        post(Lang.s("悬浮球图标已更新"))
+                    } else {
+                        post(Lang.s("图片读取失败"), error = true)
+                    }
+                }
+            }
+        }
 
         // caps 用 Activity 字段而不是局部 state：startRecording 在主线程被调用，
         // 需要不阻塞地拿到 root 探测结果。
@@ -165,9 +239,8 @@ class MainActivity : ComponentActivity() {
         var videos by remember { mutableStateOf<List<SavedVideo>>(emptyList()) }
         var refreshKey by remember { mutableIntStateOf(0) }
 
-        // 应用选择器：列表需要查包管理器，放到打开时再加载，避免启动变慢。
-        var pickerApps by remember { mutableStateOf<List<CapturableApp>?>(null) }
         var showPicker by remember { mutableStateOf(false) }
+        var appsLoading by remember { mutableStateOf(true) }
 
         // 已安装应用清单，用于把 targetUids 还原成名字显示在录制键下方。
         // 启动时后台加载一次，之后复用。
@@ -180,6 +253,7 @@ class MainActivity : ComponentActivity() {
             }
             allApps = result.apps
             scanInfo = result
+            appsLoading = false
         }
         val selectedApps = remember(config.targetUids, allApps) {
             val byUid = allApps.associateBy { it.uid }
@@ -283,7 +357,16 @@ class MainActivity : ComponentActivity() {
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background,
         ) {
-            Box(Modifier.safeDrawingPadding()) {
+            // 顶部不预留安全区：让背景/星空延伸到透明状态栏下，融为一体。
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(
+                            WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom,
+                        ),
+                    ),
+            ) {
                 MainScreen(
                     state = state,
                     config = config,
@@ -334,6 +417,22 @@ class MainActivity : ComponentActivity() {
                     onUndoDelete = { pendingUndo = null },
                     onOpenVideoUri = { uri -> openInGallery(uri) },
                     onDismissMessage = { RecordController.consumeMessage() },
+                    themeMode = themeMode,
+                    onThemeModeChange = onThemeModeChange,
+                    backgroundPath = backgroundPath,
+                    onPickBackground = { backgroundPicker.launch(arrayOf("image/*")) },
+                    onResetBackground = { settings.setBackgroundPath(null) },
+                    overlayIconPath = overlayIconPath,
+                    overlaySizeDp = overlaySizeDp,
+                    onPickOverlayIcon = { overlayIconPicker.launch(arrayOf("image/*")) },
+                    onResetOverlayIcon = {
+                        settings.setOverlayIconPath(null)
+                        OverlayController.refreshStyle(this@MainActivity)
+                    },
+                    onOverlaySizeChange = { size ->
+                        settings.setOverlaySizeDp(size)
+                        OverlayController.refreshStyle(this@MainActivity)
+                    },
                     overlayAllowed = overlayAllowed,
                     onRequestOverlay = {
                         if (android.provider.Settings.canDrawOverlays(this@MainActivity)) {
@@ -353,27 +452,19 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onOpenAppPicker = {
-                        scope.launch {
-                            // 优先复用启动时已加载的清单，避免每次打开都扫一遍包管理器。
-                            if (allApps.isEmpty()) {
-                                val result = withContext(Dispatchers.IO) {
-                                    CapturableApps.list(this@MainActivity)
-                                }
-                                allApps = result.apps
-                                scanInfo = result
-                            }
-                            pickerApps = allApps
-                            showPicker = true
-                        }
+                        // 直接打开对话框；清单由启动时单次后台扫描填充，
+                        // 不再在点击时重复扫描包管理器（会卡住点击反馈）。
+                        showPicker = true
                     },
                     selectedApps = selectedApps,
                 )
 
                 if (showPicker) {
                     AppPickerDialog(
-                        apps = pickerApps ?: emptyList(),
+                        apps = allApps,
                         selected = config.targetUids,
                         scanInfo = scanInfo,
+                        loading = appsLoading,
                         onConfirm = { picked ->
                             settings.update { current -> current.copy(targetUids = picked) }
                             showPicker = false
@@ -429,6 +520,11 @@ class MainActivity : ComponentActivity() {
             ) {
                 missing += Manifest.permission.READ_MEDIA_VIDEO
             }
+        } else if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            // Android 10–12 读取录像列表需要旧版存储权限。
+            missing += Manifest.permission.READ_EXTERNAL_STORAGE
         }
 
         if (missing.isNotEmpty()) {
@@ -467,6 +563,44 @@ class MainActivity : ComponentActivity() {
         contentResolver.delete(video.uri, null, null) > 0
     } catch (_: Throwable) {
         false
+    }
+
+    /** 把用户选的图片压缩后保存到应用内部目录，返回本地路径。 */
+    private fun importImage(uri: Uri, fileName: String, maxDim: Int, jpeg: Boolean): String? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val decoded = contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            } ?: return null
+            val longest = maxOf(decoded.width, decoded.height)
+            val bitmap = if (longest > maxDim) {
+                val scale = maxDim.toFloat() / longest
+                Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * scale).toInt().coerceAtLeast(1),
+                    (decoded.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                ).also { if (it !== decoded) decoded.recycle() }
+            } else {
+                decoded
+            }
+            val out = File(filesDir, fileName)
+            FileOutputStream(out).use { stream ->
+                val format = if (jpeg) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG
+                bitmap.compress(format, 92, stream)
+            }
+            out.absolutePath
+        } catch (t: Throwable) {
+            AppLog.w("MainActivity", "读取自定义图片失败：${t.message}")
+            null
+        }
     }
 
     private fun exportModule(): Uri? {

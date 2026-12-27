@@ -17,6 +17,7 @@ import com.lbc.liblcat.planetsc.app.model.Dimensions
 import com.lbc.liblcat.planetsc.app.model.VideoCodecChoice
 import com.lbc.liblcat.planetsc.app.root.RootShell
 import com.lbc.liblcat.planetsc.app.util.AppLog
+import com.lbc.liblcat.planetsc.app.util.PerformanceMode
 import java.io.File
 import java.util.concurrent.locks.ReentrantLock
 
@@ -211,9 +212,14 @@ class CodecScreenRecorder(
         // join 自己会一直等到超时，白等 2 秒后再假装"线程未退出"，
         // 所以这里必须跳过自 join。
         if (Thread.currentThread() !== videoThread) {
-            videoThread.join(2000)
+            // 视频循环内部 dequeueOutputBuffer 超时是 10s，只等 2s 就去 release 编码器，
+            // 会让还在阻塞的 videoLoop 抛 IllegalStateException → 触发 fail()/onFatal
+            // → 把正在收尾保存的成品文件删掉（“没有生成有效的录像文件”的根源）。
+            videoThread.join(12_000)
             if (videoThread.isAlive) {
-                AppLog.w(TAG, "视频线程 2s 内未退出，仍继续收尾")
+                AppLog.w(TAG, "视频线程 12s 内未退出，仍继续收尾")
+            } else {
+                AppLog.d(TAG, "视频线程已正常退出")
             }
         }
 
@@ -332,6 +338,25 @@ class CodecScreenRecorder(
         var h = spec.size.height
         var fps = spec.frameRate
         var bitRate = spec.bitRate
+
+        // 软件编码器（c2.android / OMX.google）在虚拟机或低端机上跑 720p60
+        // 会吃满 CPU，连界面都会卡。这里自动降载：模拟器 360p@30fps，
+        // 其它软件编码环境 480p@30fps，码率上限 6Mbps，保证能流畅录完。
+        if (info != null && isSoftwareCodec(info.name)) {
+            val maxShortEdge = if (PerformanceMode.isLowPerformance) 360f else 480f
+            val shortEdge = minOf(w, h)
+            if (shortEdge > maxShortEdge) {
+                val scale = maxShortEdge / shortEdge
+                w = Math.round(w * scale)
+                h = Math.round(h * scale)
+            }
+            fps = minOf(fps, 30)
+            bitRate = minOf(bitRate, 6_000_000)
+            AppLog.w(
+                TAG,
+                "软件编码器 ${info.name} 开销过高，自动降载为 ${w}x$h @${fps}帧 ${bitRate / 1_000_000}Mbps",
+            )
+        }
 
         if (vc != null) {
             // 尺寸适配：精确 → 对齐修正 → 一路缩小，直到该编码器真的接受。
@@ -487,15 +512,26 @@ class CodecScreenRecorder(
         val ah = downAlign(height, vc.heightAlignment)
         if (exactSizeSupported(vc, aw, ah) == true) return aw to ah
 
-        // 再按比例缩小：从 0.9 一路降到 0.3，每档都先对齐再询问。
-        var scale = 0.9f
-        while (scale >= 0.3f) {
-            val cw = downAlign((width * scale).toInt(), vc.widthAlignment)
-            val ch = downAlign((height * scale).toInt(), vc.heightAlignment)
+        // 按 0.5% 的细步长从上限往下找，而不是 10% 一档。
+        //
+        // 之前的 0.9/0.8/0.7/0.6 粗步长在遇到最大高度 1080p 的编码器时，
+        // 720x1600 会直接从 0.7（1120 高，失败）跳到 0.6（430x958），
+        // 画面一下缩小到 43%，用户看到的就是"录出来很糊"。
+        // 用声明上限先算出头，再以 0.5% 步长逼近可支持的最大尺寸，
+        // 同时用四舍五入避免 float 0.6f 把 432 截成 431 再对齐成 430。
+        val maxW = runCatching { vc.supportedWidths.upper }.getOrNull()
+            ?.takeIf { it > 0 } ?: width
+        val maxH = runCatching { vc.supportedHeights.upper }.getOrNull()
+            ?.takeIf { it > 0 } ?: height
+        val cap = minOf(1f, maxW.toFloat() / width, maxH.toFloat() / height)
+        var scale = cap.coerceAtMost(0.999f)
+        while (scale >= 0.25f) {
+            val cw = downAlign(Math.round(width * scale), vc.widthAlignment)
+            val ch = downAlign(Math.round(height * scale), vc.heightAlignment)
             if (cw > 0 && ch > 0 && exactSizeSupported(vc, cw, ch) == true) {
                 return cw to ch
             }
-            scale -= 0.1f
+            scale -= 0.005f
         }
         return null
     }
@@ -834,21 +870,31 @@ class CodecScreenRecorder(
                 sink.abandonTrack()
             }
         } catch (t: Throwable) {
-            AppLog.e(
-                TAG,
-                "视频编码中断（${mimeLabel(mime)} $encoderName " +
-                    "${canvas.width}x${canvas.height} " +
-                    "@${encoderFps}帧 ${encoderBitRate / 1_000_000}Mbps）：" +
-                    "${t.javaClass.simpleName}: ${t.message}",
-                t,
-            )
-            if (!formatAdded) sink.abandonTrack()
-            val hint = if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
-                "，可将编码格式改为 H.264 重试"
+            val stillRunning = synchronized(lock) { running }
+            if (!stillRunning) {
+                // 正常停止收尾期间发生的编码器关闭异常属于预期情况：
+                // 不要走 fail()/onFatal（它会把即将保存的成品文件删掉）。
+                AppLog.w(
+                    TAG,
+                    "停止收尾时视频编码器已关闭：${t.javaClass.simpleName}: ${t.message}（保留已写入片段）",
+                )
             } else {
-                ""
+                AppLog.e(
+                    TAG,
+                    "视频编码中断（${mimeLabel(mime)} $encoderName " +
+                        "${canvas.width}x${canvas.height} " +
+                        "@${encoderFps}帧 ${encoderBitRate / 1_000_000}Mbps）：" +
+                        "${t.javaClass.simpleName}: ${t.message}",
+                    t,
+                )
+                val hint = if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                    "，可将编码格式改为 H.264 重试"
+                } else {
+                    ""
+                }
+                fail("视频编码中断：${t.message}$hint", t)
             }
-            fail("视频编码中断：${t.message}$hint", t)
+            if (!formatAdded) sink.abandonTrack()
         }
     }
 
@@ -974,7 +1020,7 @@ class CodecScreenRecorder(
                 }
             }
             // 收尾：把缓冲里的音频写完
-            drainAudio(codec, info, lastPts)
+            drainAudio(codec, info, lastPts, track, formatAdded)
         } catch (t: Throwable) {
             // 若这条轨道还没建起来就崩了，必须放弃它，否则 muxer 会一直等不到而永不启动。
             if (!formatAdded) sink.abandonTrack()
@@ -1002,7 +1048,13 @@ class CodecScreenRecorder(
         }
     }
 
-    private fun drainAudio(codec: MediaCodec, info: MediaCodec.BufferInfo, endPts: Long) {
+    private fun drainAudio(
+        codec: MediaCodec,
+        info: MediaCodec.BufferInfo,
+        endPts: Long,
+        trackIn: Int,
+        formatAddedIn: Boolean,
+    ) {
         try {
             val inIndex = codec.dequeueInputBuffer(50_000)
             if (inIndex >= 0) {
@@ -1014,8 +1066,8 @@ class CodecScreenRecorder(
                     MediaCodec.BUFFER_FLAG_END_OF_STREAM,
                 )
             }
-            var track = -1
-            var formatAdded = false
+            var track = trackIn
+            var formatAdded = formatAddedIn
             val deadline = SystemClock.elapsedRealtime() + 1500
             while (SystemClock.elapsedRealtime() < deadline) {
                 val outIndex = codec.dequeueOutputBuffer(info, 20_000)

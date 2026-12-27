@@ -23,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Alignment
@@ -43,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.vector.PathParser
 import dev.chrisbanes.haze.HazeState
 import com.lbc.liblcat.planetsc.app.service.RecordPhase
+import com.lbc.liblcat.planetsc.app.util.PerformanceMode
 import com.lbc.liblcat.planetsc.app.util.PlanetGlyphPaths
 import com.lbc.liblcat.planetsc.app.ui.theme.AuroraColors
 import kotlinx.coroutines.delay
@@ -68,7 +70,8 @@ val LocalStarHaze = staticCompositionLocalOf<HazeState?> { null }
 fun PlanetBackdrop(modifier: Modifier = Modifier) {
     val scheme = MaterialTheme.colorScheme
     val dark = scheme.background.luminance() < 0.5f
-    val stars = remember {
+    val lowPerformance = remember { PerformanceMode.isLowPerformance }
+    val stars = remember(lowPerformance) {
         val rnd = Random(20261224)
         val palette = listOf(
             Color(0xFFF2F8FF),
@@ -76,7 +79,7 @@ fun PlanetBackdrop(modifier: Modifier = Modifier) {
             Color(0xFFFFF0D4),
             Color(0xFFE3D7FF),
         )
-        List(22) {
+        List(if (lowPerformance) 14 else 22) {
             val angle = rnd.nextFloat() * (2f * Math.PI.toFloat())
             val speed = 0.0015f + rnd.nextFloat() * 0.0035f
             StarSpec(
@@ -93,6 +96,7 @@ fun PlanetBackdrop(modifier: Modifier = Modifier) {
     }
     val time = remember { mutableFloatStateOf(0f) }
     LaunchedEffect(Unit) {
+        if (lowPerformance) return@LaunchedEffect
         val start = System.nanoTime()
         while (true) {
             delay(125)
@@ -137,9 +141,9 @@ fun PlanetBackdrop(modifier: Modifier = Modifier) {
                 style = Stroke(stroke),
             )
         }
-        // 星星层：只重绘这一层，且 8fps 刷新。
+        // 星星层：只重绘这一层，且 8fps 刷新；模拟器上保持静态减少重绘。
         Canvas(Modifier.fillMaxSize()) {
-            val t = time.floatValue
+            val t = if (lowPerformance) 0f else time.floatValue
             val starAlpha = if (dark) 0.55f else 0.28f
             stars.forEach { star ->
                 // 取模回绕：星星离开屏幕后从对侧回来，保证画面里一直有星星。
@@ -149,7 +153,7 @@ fun PlanetBackdrop(modifier: Modifier = Modifier) {
                 val color = if (dark) star.color else scheme.primary
                 val alpha = star.alpha * starAlpha
                 val radius = star.radius.dp.toPx() * (if (dark) 1f else 0.85f)
-                if (star.glow) {
+                if (star.glow && !lowPerformance) {
                     // 一层柔和外晕即可，避免每帧画太多同心圆。
                     drawCircle(
                         color = color.copy(alpha = alpha * 0.12f),
@@ -219,25 +223,18 @@ fun PlanetRecordDial(
     val bodyPath = remember { PathParser().parsePathString(PlanetGlyphPaths.BODY).toPath() }
     val ringPath = remember { PathParser().parsePathString(PlanetGlyphPaths.RING).toPath() }
 
-    val transition = rememberInfiniteTransition(label = "planet-ring")
-    val bob by transition.animateFloat(
-        initialValue = -1f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "ring-bob",
-    )
-    val pulse by transition.animateFloat(
-        initialValue = 0.22f,
-        targetValue = 0.55f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "planet-glow",
-    )
+    // 常驻动画改为 20fps 的低频时间循环（模拟器 10fps）：不再每帧请求
+    // 120Hz 重绘，显著减少 Canvas 重绘以及顶栏/底栏模糊源的刷新。
+    val lowPerformance = remember { PerformanceMode.isLowPerformance }
+    var animTime by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(lowPerformance) {
+        val start = System.nanoTime()
+        val intervalMs = if (lowPerformance) 90L else 50L
+        while (true) {
+            delay(intervalMs)
+            animTime = (System.nanoTime() - start) / 1_000_000_000f
+        }
+    }
     val scope = rememberCoroutineScope()
     val wobble = remember { Animatable(0f) }
 
@@ -272,8 +269,10 @@ fun PlanetRecordDial(
             val glyphX = PlanetGlyphPaths.CENTER_X
             val glyphY = PlanetGlyphPaths.CENTER_Y
             val colors = listOf(color1, color2, color3)
-            val glowStrength = if (recording) pulse else 0.22f
-            val bobPx = bob * 1.2.dp.toPx()
+            val t = animTime
+            val pulse = 0.385f + 0.165f * sin(t * (2f * Math.PI.toFloat() / 3.0f))
+            val glowStrength = if (recording) pulse.coerceIn(0.22f, 0.55f) else 0.22f
+            val bobPx = sin(t * (2f * Math.PI.toFloat() / 2.4f)) * 1.2.dp.toPx()
             val brush = Brush.linearGradient(
                 colors = colors,
                 start = Offset(30f, 40f),

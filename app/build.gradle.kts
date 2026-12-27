@@ -17,10 +17,11 @@ android {
     defaultConfig {
         // 显式固定 applicationId，避免以后改 namespace 时包名跟着变
         applicationId = "com.lbc.liblcat.planetsc.app"
-        minSdk = 30
+        // Android 10（API 29）起可用；系统内录/按应用内录本身从 Android 10 开始支持
+        minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 5
+        versionName = "1.4"
     }
 
     signingConfigs {

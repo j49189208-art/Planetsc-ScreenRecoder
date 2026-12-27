@@ -186,6 +186,21 @@
     "首页": "Home",
     "高度": "Height",
     "麦克风": "Microphone",
-    "麦克风 + 内录": "Mic + internal"
+    "麦克风 + 内录": "Mic + internal",
+    "外观": "Appearance",
+    "深色": "Dark",
+    "浅色": "Light",
+    "悬浮球": "Floating ball",
+    "大小": "Size",
+    "选择图标": "Choose icon",
+    "恢复默认": "Reset to default",
+    "背景": "Background",
+    "更换背景": "Change background",
+    "已自定义背景": "Custom background in use",
+    "使用默认深空背景": "Using default deep-space background",
+    "背景已更新": "Background updated",
+    "悬浮球图标已更新": "Floating ball icon updated",
+    "图片读取失败": "Failed to read image",
+    "正在读取应用列表…": "Loading apps…"
   }
 }

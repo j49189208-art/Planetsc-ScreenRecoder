@@ -1,4 +1,27 @@
-# 更新日志
+# 更新日志 / Changelog
+
+## 1.4
+
+版本号 / Version code：`versionCode 5` / `versionName 1.4`
+
+### 新功能 / New Features
+- **外观模式切换**：支持「跟随系统 / 深色 / 浅色」，立即生效并持久化，5 种外语同步补全。/ Appearance mode: Follow system / Dark / Light, persisted immediately.
+- **自定义背景**：可将相册图片设为应用背景，自动叠加主题色遮罩保证文字可读性。/ Custom app background image with an automatic legibility scrim.
+- **自定义悬浮球**：支持更换悬浮球图标与调整大小（40–88dp），悬浮窗使用 Planet.svg 行星矢量路径。/ Custom floating ball icon and size (40–88dp), drawn with the Planet.svg vector.
+- **最低系统降至 Android 10（API 29）**：补齐旧系统屏幕尺寸读取与 Android 10–12 存储权限。/ Lowered minimum SDK to Android 10 (API 29).
+
+### 星球视觉与悬浮窗 / Planet Visuals & Floating Window
+- 首页录制键改用 Planet.svg 透明矢量：星环缓慢上下浮动、点击轻晃，青紫与暖黄平滑渐变。/ Home record dial uses Planet.svg paths with bobbing ring, tap wobble, and smooth color transition.
+- 悬浮窗待机为圆形、录制展开为胶囊：左侧黄色星球（点击展开/收起）→ 结束录制 → 时间 → 暂停。/ Idle circle expands into a recording capsule: yellow planet (expand/collapse) → Stop → Timer → Pause.
+- 顶栏改为向下渐淡的渐变模糊并与状态栏融合；支持自定义背景与星空背景。/ Top bar uses progressive fading blur merged with the status bar.
+- 背景星点缓慢漂移循环回绕，不闪烁。/ Slow drifting stars with wrap-around.
+
+### 修复与性能 / Fixes & Performance
+- 修复停止录制时等待超时导致编码器异常回调误删成品文件的问题；MP4 写入相册统一使用 `video/mp4` 并校验字节数。/ Fixed stop-time race deleting the output file; enforced `video/mp4` container MIME and byte-count verification.
+- 修复编码器尺寸粗粒度回退导致画面降到 430x958 变糊的问题，改为细步长逼近支持上限并提高自动码率。/ Fixed coarse encoder size fallback (e.g. 430x958) causing blurry recordings; finer size search and higher auto bitrate.
+- 优化应用选择器：图标异步加载并缓存、点击不重复扫描，消除卡顿。/ App picker performance: async cached icons and no redundant package scans.
+- 针对模拟器/虚拟机优化：自动降载软件编码器、减少高开销模糊与动画，并兼容拒绝第二悬浮窗的环境（关闭区自动兼容）。/ Emulator improvements: software-encoder load cap, reduced blur/animation cost, and dismiss-zone fallback for containers rejecting a second overlay window.
+- 声音范围入口移至录制按钮下方，移除参数页旧入口。/ Moved sound-scope entry below the record button.
 
 ## 1.3.0
 

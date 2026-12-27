@@ -118,4 +118,16 @@ object OverlayController {
         controls?.hide()
         controls = null
     }
+
+    /**
+     * 自定义图标/尺寸改变后重建待机态悬浮球。
+     * 录制中不打断当前悬浮控制条，新样式等下次进入应用或录制结束时生效。
+     */
+    fun refreshStyle(context: Context) {
+        val current = controls ?: return
+        if (RecordController.state.value.phase != RecordPhase.IDLE) return
+        current.hide()
+        controls = null
+        attach(context)
+    }
 }

@@ -2,9 +2,13 @@ package com.lbc.liblcat.planetsc.app.data
 
 import android.content.Context
 import com.lbc.liblcat.planetsc.app.model.RecordingConfig
+import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+
+/** 外观模式：跟随系统 / 深色 / 浅色。 */
+enum class ThemeMode { SYSTEM, DARK, LIGHT }
 
 /**
  * 录制设置的持久化。用 SharedPreferences 是刻意的选择：这份数据很小、
@@ -13,10 +17,57 @@ import kotlinx.coroutines.flow.asStateFlow
 class SettingsStore(context: Context) {
 
     private val prefs =
-        context.applicationContext.getSharedPreferences("aurora_settings", Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _config = MutableStateFlow(load())
     val config: StateFlow<RecordingConfig> = _config.asStateFlow()
+
+    private val _themeMode = MutableStateFlow(
+        runCatching {
+            ThemeMode.valueOf(prefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.name)!!)
+        }.getOrDefault(ThemeMode.SYSTEM),
+    )
+    val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
+
+    fun setThemeMode(mode: ThemeMode) {
+        if (_themeMode.value == mode) return
+        _themeMode.value = mode
+        prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
+    }
+
+    /** 自定义的应用背景图片（内部存储路径）；null 表示默认深空背景。 */
+    private val _backgroundPath = MutableStateFlow(
+        prefs.getString(KEY_BACKGROUND_PATH, null)?.takeIf { File(it).exists() },
+    )
+    val backgroundPath: StateFlow<String?> = _backgroundPath.asStateFlow()
+
+    fun setBackgroundPath(path: String?) {
+        _backgroundPath.value = path
+        prefs.edit().putString(KEY_BACKGROUND_PATH, path).apply()
+    }
+
+    /** 自定义悬浮球图标路径；null 表示默认星球图标。 */
+    private val _overlayIconPath = MutableStateFlow(
+        prefs.getString(KEY_OVERLAY_ICON_PATH, null)?.takeIf { File(it).exists() },
+    )
+    val overlayIconPath: StateFlow<String?> = _overlayIconPath.asStateFlow()
+
+    fun setOverlayIconPath(path: String?) {
+        _overlayIconPath.value = path
+        prefs.edit().putString(KEY_OVERLAY_ICON_PATH, path).apply()
+    }
+
+    /** 悬浮球尺寸（dp），范围 40–88，默认 56。 */
+    private val _overlaySizeDp = MutableStateFlow(
+        prefs.getFloat(KEY_OVERLAY_SIZE_DP, DEFAULT_OVERLAY_SIZE_DP).coerceIn(40f, 88f),
+    )
+    val overlaySizeDp: StateFlow<Float> = _overlaySizeDp.asStateFlow()
+
+    fun setOverlaySizeDp(sizeDp: Float) {
+        val coerced = sizeDp.coerceIn(40f, 88f)
+        _overlaySizeDp.value = coerced
+        prefs.edit().putFloat(KEY_OVERLAY_SIZE_DP, coerced).apply()
+    }
 
     fun update(transform: (RecordingConfig) -> RecordingConfig) {
         val next = transform(_config.value)
@@ -50,6 +101,15 @@ class SettingsStore(context: Context) {
                 ?.toSet()
                 ?: defaults.targetUids,
         )
+    }
+
+    companion object {
+        const val PREFS_NAME = "aurora_settings"
+        const val KEY_THEME_MODE = "theme_mode"
+        const val KEY_BACKGROUND_PATH = "app_background_path"
+        const val KEY_OVERLAY_ICON_PATH = "overlay_icon_path"
+        const val KEY_OVERLAY_SIZE_DP = "overlay_size_dp"
+        const val DEFAULT_OVERLAY_SIZE_DP = 56f
     }
 
     private fun save(config: RecordingConfig) {
